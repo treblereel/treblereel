@@ -20,10 +20,9 @@ jobs:
           path: discord-state.json
           key: discord-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: discord-v1-
-      - name: Check public pushes and published releases
+      - name: Check published releases for three projects
         env:
           GH_TOKEN: ${{ github.token }}
-          ACTIVITY: ${{ secrets.DISCORD_ACTIVITY }}
           RELEASES: ${{ secrets.DISCORD_RELEASES }}
         shell: python
         run: |
@@ -53,17 +52,7 @@ jobs:
               return value and dt.datetime.fromisoformat(value.replace('Z', '+00:00')) >= cutoff
 
           seen = {key: date for key, date in data['seen'].items() if recent(date)}
-          direct = {'treblereel/j2cl-maven-plugin-ng', 'treblereel/quill', 'crysknife-io/crysknife'}
-          projects = set(direct)
-          page = 1
-          while True:
-              batch = get(f'/users/treblereel/repos?type=owner&per_page=100&page={page}')
-              for repo in batch:
-                  if repo['visibility'] == 'public' and max(repo['pushed_at'] or '', repo['updated_at'] or '') >= (now - dt.timedelta(days=3)).strftime('%Y-%m-%dT%H:%M:%SZ'):
-                      projects.add(repo['full_name'])
-              if len(batch) < 100:
-                  break
-              page += 1
+          projects = {'treblereel/j2cl-maven-plugin-ng', 'treblereel/quill', 'crysknife-io/crysknife'}
 
           sent = 0
           for name in sorted(projects):
@@ -71,7 +60,6 @@ jobs:
               url = 'https://github.com/' + name
               try:
                   releases = get(base + '/releases?per_page=30')
-                  events = [] if name in direct else get(base + '/events?per_page=100')
               except urllib.error.HTTPError as error:
                   if error.code in (404, 410):
                       continue
@@ -87,21 +75,6 @@ jobs:
                       'url': release['html_url'], 'color': 3066993, 'timestamp': date,
                       'description': (release['body'] or 'Open the release notes for details.')[:1400],
                       'fields': [{'name': 'Project', 'value': f'[Repository]({url}) · [Release notes]({release["html_url"]})'}]})
-                  seen[key] = date
-                  sent += 1
-              for event in reversed(events):
-                  key = 'push-' + event['id']
-                  date = event['created_at']
-                  if event['type'] != 'PushEvent' or not event.get('public', True) or not recent(date) or key in seen:
-                      continue
-                  push = event['payload']
-                  head = push['head']
-                  before = push.get('before', '')
-                  link = url + ('/compare/' + before + '...' + head if before.strip('0') else '/commit/' + head)
-                  branch = push['ref'].removeprefix('refs/heads/')
-                  post('ACTIVITY', {'title': f'{name} · {branch}'[:250], 'url': link,
-                      'description': f'{event["actor"]["login"]} pushed updates · [View changes]({link})',
-                      'timestamp': date, 'color': 5793266})
                   seen[key] = date
                   sent += 1
           data['seen'] = seen
