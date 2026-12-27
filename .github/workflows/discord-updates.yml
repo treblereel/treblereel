@@ -1,0 +1,109 @@
+name: Discord updates
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: discord-updates
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: discord-state.json
+          key: discord-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: discord-v1-
+      - name: Check public pushes and published releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTIVITY: ${{ secrets.DISCORD_ACTIVITY }}
+          RELEASES: ${{ secrets.DISCORD_RELEASES }}
+        shell: python
+        run: |
+          import datetime as dt
+          import json, os, pathlib, time, urllib.request, urllib.error
+
+          def get(path):
+              request = urllib.request.Request('https://api.github.com' + path, headers={
+                  'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                  'Accept': 'application/vnd.github+json'})
+              with urllib.request.urlopen(request, timeout=20) as response:
+                  return json.load(response)
+
+          def post(channel, embed):
+              payload = json.dumps({'allowed_mentions': {'parse': []}, 'embeds': [embed]}).encode()
+              request = urllib.request.Request(os.environ[channel] + '?wait=true', data=payload,
+                  headers={'Content-Type': 'application/json', 'User-Agent': 'TreblereelUpdates/1.0'})
+              with urllib.request.urlopen(request, timeout=20) as response:
+                  assert json.load(response)['id']
+              time.sleep(0.6)
+
+          now = dt.datetime.now(dt.timezone.utc)
+          state = pathlib.Path('discord-state.json')
+          data = json.loads(state.read_text()) if state.exists() else {'start': now.isoformat(), 'seen': {}}
+          cutoff = max(now - dt.timedelta(days=3), dt.datetime.fromisoformat(data['start']))
+          def recent(value):
+              return value and dt.datetime.fromisoformat(value.replace('Z', '+00:00')) >= cutoff
+
+          seen = {key: date for key, date in data['seen'].items() if recent(date)}
+          direct = {'treblereel/j2cl-maven-plugin-ng', 'treblereel/quill', 'crysknife-io/crysknife'}
+          projects = set(direct)
+          page = 1
+          while True:
+              batch = get(f'/users/treblereel/repos?type=owner&per_page=100&page={page}')
+              for repo in batch:
+                  if repo['visibility'] == 'public' and max(repo['pushed_at'] or '', repo['updated_at'] or '') >= (now - dt.timedelta(days=3)).strftime('%Y-%m-%dT%H:%M:%SZ'):
+                      projects.add(repo['full_name'])
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          sent = 0
+          for name in sorted(projects):
+              base = '/repos/' + name
+              url = 'https://github.com/' + name
+              try:
+                  releases = get(base + '/releases?per_page=30')
+                  events = [] if name in direct else get(base + '/events?per_page=100')
+              except urllib.error.HTTPError as error:
+                  if error.code in (404, 410):
+                      continue
+                  raise
+              for release in reversed(releases):
+                  date = release['published_at']
+                  key = 'release-' + str(release['id'])
+                  if release['draft'] or not recent(date) or key in seen:
+                      continue
+                  title = release['name'] or release['tag_name']
+                  kind = 'Pre-release' if release['prerelease'] else 'New release'
+                  post('RELEASES', {'title': f'{kind} · {name} · {title}'[:250],
+                      'url': release['html_url'], 'color': 3066993, 'timestamp': date,
+                      'description': (release['body'] or 'Open the release notes for details.')[:1400],
+                      'fields': [{'name': 'Project', 'value': f'[Repository]({url}) · [Release notes]({release["html_url"]})'}]})
+                  seen[key] = date
+                  sent += 1
+              for event in reversed(events):
+                  key = 'push-' + event['id']
+                  date = event['created_at']
+                  if event['type'] != 'PushEvent' or not event.get('public', True) or not recent(date) or key in seen:
+                      continue
+                  push = event['payload']
+                  head = push['head']
+                  before = push.get('before', '')
+                  link = url + ('/compare/' + before + '...' + head if before.strip('0') else '/commit/' + head)
+                  branch = push['ref'].removeprefix('refs/heads/')
+                  post('ACTIVITY', {'title': f'{name} · {branch}'[:250], 'url': link,
+                      'description': f'{event["actor"]["login"]} pushed updates · [View changes]({link})',
+                      'timestamp': date, 'color': 5793266})
+                  seen[key] = date
+                  sent += 1
+          data['seen'] = seen
+          state.write_text(json.dumps(data))
+          print(f'Checked {len(projects)} projects. Sent {sent} notifications.')
